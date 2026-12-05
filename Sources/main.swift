@@ -3,6 +3,7 @@
 
 import Cocoa
 import WebKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 // MARK: - Model
@@ -331,6 +332,71 @@ let avatarJS = """
   return { src: img ? img.src : null, label: a.getAttribute('aria-label') || '' };
 })()
 """
+
+// MARK: - Web view
+
+/// Messenger không nhận file kéo thả (PDF…) trong WebKit => tự bắt thao tác thả file
+/// và gắn file vào ô "đính kèm" của Messenger, như khi bấm nút đính kèm rồi chọn file.
+final class SideboxWebView: WKWebView {
+    private func files(_ s: NSDraggingInfo) -> [URL] {
+        let urls = s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.filter { !$0.hasDirectoryPath }
+    }
+    private var handlesDrops: Bool {
+        guard let h = url?.host?.lowercased() else { return false }
+        return h == "messenger.com" || h.hasSuffix(".messenger.com") || h.hasSuffix("facebook.com")
+    }
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation {
+        handlesDrops && !files(s).isEmpty ? .copy : super.draggingEntered(s)
+    }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation {
+        handlesDrops && !files(s).isEmpty ? .copy : super.draggingUpdated(s)
+    }
+    override func prepareForDragOperation(_ s: NSDraggingInfo) -> Bool {
+        handlesDrops && !files(s).isEmpty ? true : super.prepareForDragOperation(s)
+    }
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        let urls = files(s)
+        guard handlesDrops, !urls.isEmpty else { return super.performDragOperation(s) }
+        attach(urls)
+        return true
+    }
+    override func concludeDragOperation(_ s: NSDraggingInfo?) {
+        if let s, handlesDrops, !files(s).isEmpty { return }
+        super.concludeDragOperation(s)
+    }
+
+    /// Gắn file vào ô chọn file của trang (Messenger hiện file ở khung soạn tin, bấm Enter để gửi).
+    func attach(_ urls: [URL]) {
+        let items: [[String: String]] = urls.prefix(10).compactMap { u in
+            guard let d = try? Data(contentsOf: u), d.count <= 100 * 1024 * 1024 else { return nil }
+            let type = UTType(filenameExtension: u.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            return ["name": u.lastPathComponent, "type": type, "b64": d.base64EncodedString()]
+        }
+        guard !items.isEmpty else { return NSSound.beep() }
+        let js = """
+            const list = files.map(f => {
+              const bin = atob(f.b64), u = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+              return new File([u], f.name, { type: f.type, lastModified: Date.now() });
+            });
+            const inputs = [...document.querySelectorAll('input[type=file]')];
+            if (!inputs.length) return 'noinput';
+            const ok = (i) => !i.accept || /\\*|application|pdf/i.test(i.accept);
+            const input = inputs.find(i => ok(i) && i.multiple) || inputs.find(ok) || inputs[0];
+            const dt = new DataTransfer();
+            list.forEach(f => dt.items.add(f));
+            input.files = dt.files;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            return 'ok';
+            """
+        callAsyncJavaScript(js, arguments: ["files": items], in: nil, in: .page) { r in
+            if case .success(let v) = r, v as? String == "ok" { return }
+            NSSound.beep()
+        }
+    }
+}
 
 // MARK: - Sidebar item
 
@@ -1161,7 +1227,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         ucc.add(self, name: "sidebox")
         cfg.userContentController = ucc
 
-        let wv = WKWebView(frame: .zero, configuration: cfg)
+        let wv = SideboxWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = true
