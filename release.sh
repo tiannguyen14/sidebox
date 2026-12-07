@@ -21,7 +21,7 @@ rm -f "$ZIP"
 ditto -c -k --keepParent build/Sidebox.app "$ZIP"
 
 git add -A
-git commit -m "Sidebox $V" -m "$NOTES" || true
+git commit -m "Sidebox $V" -m "$NOTES" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" || true
 git tag "v$V"
 git push origin HEAD --tags
 gh release create "v$V" "$ZIP" "build/Sidebox-$V.dmg" --repo "$REPO" --title "Sidebox $V" --notes "${NOTES:-Sidebox $V}"
