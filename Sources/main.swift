@@ -334,6 +334,17 @@ let iconJS = """
 /// Avatar + tên tài khoản Google (nút tài khoản góc phải trên Gmail/Calendar/Drive…).
 let avatarJS = """
 (() => {
+  // Messenger/Facebook: nút tài khoản ("Tên @user - Cài đặt, trợ giúp…"), ảnh nằm trong <svg><image>
+  if (/(^|\\.)(messenger|facebook)\\.com$/.test(location.hostname)) {
+    const re = /Cài đặt, trợ giúp|Settings, help|Trang cá nhân của bạn|Your profile/i;
+    const b = document.querySelector('[aria-controls="mw-inbox-settings-menu"]')
+      || [...document.querySelectorAll('[role="button"][aria-label], [role="link"][aria-label]')].find(e => re.test(e.getAttribute('aria-label')));
+    if (!b) return null;
+    const i = b.querySelector('image, img');
+    const src = i && (i.getAttribute('xlink:href') || i.getAttribute('href') || i.src);
+    const al = b.getAttribute('aria-label') || '';
+    return { src: src || null, label: /Cài đặt, trợ giúp|Settings, help/i.test(al) ? al.split(/\\s[-–]\\s/)[0].trim() : '' };
+  }
   // Chỉ tìm trong thanh đầu trang (tránh dính email trong danh sách thư)
   const root = document.querySelector('header, [role="banner"], #gb') || document;
   const cands = [...root.querySelectorAll('a[href*="accounts.google.com/SignOutOptions"], [aria-label*="@"]')];
@@ -1285,7 +1296,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         current = t
         t.lastActive = Date()
         t.notifiedBadge = t.badge  // đã xem ô này
-        if t.webView == nil { load(t) }
+        if t.webView == nil { load(t) } else if !t.avatarFetched, let wv = t.webView { fetchAvatar(t, wv: wv, attempt: 0) }
         for x in tabs { x.webView?.isHidden = x !== t }
         for p in popups.values { p.overlay?.isHidden = !(p.shown && p.tab === t) }
         if let prev { refreshItem(prev) }
@@ -1989,7 +2000,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
 
     /// Gmail/Calendar là app 1 trang, nút tài khoản hiện ra trễ => thử lại vài lần.
     func fetchAvatar(_ t: Tab, wv: WKWebView, attempt: Int) {
-        guard !t.avatarFetched, t.webView === wv, attempt < 6 else { return }
+        guard !t.avatarFetched, t.webView === wv, attempt < 12 else { return }
         wv.evaluateJavaScript(avatarJS) { [weak self] res, _ in
             guard let self else { return }
             guard let d = res as? [String: Any] else {
