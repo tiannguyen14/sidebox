@@ -278,7 +278,7 @@ let shimJS = """
 })();
 """
 
-/// Đọc nội dung mới nhất để làm preview thông báo: Gmail (thư chưa đọc đầu tiên), Messenger (cuộc trò chuyện trên cùng).
+/// Đọc nội dung mới nhất để làm preview thông báo: Gmail (thư chưa đọc đầu tiên), Messenger (cuộc trò chuyện chưa đọc trên cùng).
 let previewJS = """
 (() => {
   const h = location.hostname, clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
@@ -287,19 +287,33 @@ let previewJS = """
     if (!row) return null;
     const who = row.querySelector('.yX [email], .yW [email], .zF, .yP');
     const subj = row.querySelector('.bog'), snip = row.querySelector('.y2');
-    const body = [clean(subj && subj.textContent), clean(snip && snip.textContent).replace(/^[-–—]\\s*/, '')]
-      .filter(Boolean).join(' — ');
-    return { title: clean(who && (who.getAttribute('name') || who.textContent)), body };
+    return { kind: 'mail', sender: clean(who && (who.getAttribute('name') || who.textContent)),
+             subject: clean(subj && subj.textContent), snippet: clean(snip && snip.textContent).replace(/^[-–—]\\s*/, '') };
   }
   if (/(^|\\.)messenger\\.com$/.test(h) || /(^|\\.)facebook\\.com$/.test(h)) {
-    const a = [...document.querySelectorAll('a[href*="/t/"]')].find(x => clean(x.innerText));
-    if (!a) return null;
-    const lines = a.innerText.split('\\n').map(clean)
-      .filter(l => l && l !== '·' && !/^·?\\s*\\d+\\s*(phút|giờ|ngày|tuần|giây|m|h|d|w|min|mins|hr|hrs)$/i.test(l));
-    const body = (lines[1] || '').replace(/\\s*·\\s*\\d+\\s*\\S+$/, '');
-    const im = a.querySelector('img[src^="http"]'), sv = a.querySelector('image');
-    const img = (im && im.src) || (sv && (sv.getAttribute('xlink:href') || sv.getAttribute('href'))) || '';
-    return { title: lines[0] || '', body, img };
+    // chỉ các dòng cuộc trò chuyện (bỏ nút "Đoạn chat", Marketplace, Tin nhắn đang chờ…)
+    const rows = [...document.querySelectorAll('[role="row"] a[href*="/t/"]')].filter(a => clean(a.innerText));
+    if (!rows.length) return null;
+    const unread = (a) => /Tin nhắn chưa đọc|Unread message/i.test(a.innerText) ||
+      [...a.querySelectorAll('span')].some(x => !x.children.length && clean(x.textContent) && +getComputedStyle(x).fontWeight >= 600);
+    const a = rows.find(unread) || rows[0];
+    const skip = /^(Đang hoạt động|Active now|Tin nhắn chưa đọc:?|Unread messages?:?|·)$/i;
+    const time = /^·?\\s*(khoảng\\s*)?\\d+\\s*(giây|phút|giờ|ngày|tuần|năm|s|m|h|d|w|y|min|mins|hr|hrs)$/i;
+    const lines = a.innerText.split('\\n').map(clean).filter(l => l && !skip.test(l) && !time.test(l));
+    const name = lines[0] || '';
+    let text = (lines[1] || '').replace(/\\s*·\\s*(khoảng\\s*)?\\d+\\s*\\S+$/, ''), sender = '';
+    // nhóm: "Dũng: nội dung" (tên ngắn, viết hoa) — tin của chính mình ("Bạn:") thì bỏ qua
+    const m = text.match(/^([^:]{1,30}):\\s+([\\s\\S]+)$/);
+    if (m && /^\\p{Lu}/u.test(m[1]) && m[1].split(' ').length <= 4 && !/^(Bạn|You)$/i.test(m[1]) && m[1] !== name) {
+      sender = m[1]; text = m[2];
+    }
+    let img = '', best = 0;
+    for (const i of a.querySelectorAll('img, image')) {
+      const src = i.getAttribute('src') || i.getAttribute('xlink:href') || i.getAttribute('href') || '';
+      const w = i.getBoundingClientRect().width;
+      if (/^https?:/.test(src) && w > best) { best = w; img = src; }
+    }
+    return { kind: 'chat', name, sender, text, img };
   }
   return null;
 })()
@@ -1361,17 +1375,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
                    alt.text.lowercased() != t.service.name.lowercased() {
                     body = alt.text
                 }
-                // có preview (người gửi + nội dung) thì dùng; không thì báo chung chung
+                // Thứ tự: tên ô (Messenger/Gmail) • ai nhắn ở đâu • nội dung
                 guard let wv = t.webView else { return self.notify(title: t.service.name, body: body, tab: t) }
                 wv.evaluateJavaScript(previewJS) { res, _ in
-                    if let d = res as? [String: Any], let who = d["title"] as? String, !who.isEmpty {
-                        let text = (d["body"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? body
-                        // phụ đề = tên ô (vd Gmail Tian); ảnh = avatar người gửi (Messenger) nếu có
-                        self.fetchImage(d["img"] as? String, wv: wv) { face in
-                            self.notify(title: who, body: text, tab: t, face: face)
-                        }
-                    } else {
-                        self.notify(title: t.service.name, body: body, tab: t)
+                    guard let p = self.describePreview(res as? [String: Any]) else {
+                        return self.notify(title: t.service.name, body: body, tab: t)
+                    }
+                    self.fetchImage(p.img, wv: wv) { face in
+                        self.notify(title: t.service.name, subtitle: p.subtitle, body: p.body.isEmpty ? body : p.body, tab: t, face: face)
                     }
                 }
             }
@@ -2140,8 +2151,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         else { return }
         t.lastPageNotify = Date()
         guard !t.service.muted else { return }
+        let who = (d["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = d["body"] as? String ?? "", sub = who
+        // Messenger: tiêu đề = tên người/nhóm, nội dung nhóm dạng "Dũng: …"
+        if let h = wv.url?.host?.lowercased(), h.hasSuffix("messenger.com") || h.hasSuffix("facebook.com"), !who.isEmpty {
+            if let r = body.range(of: ": "), body.distance(from: body.startIndex, to: r.lowerBound) <= 30,
+               body[body.startIndex].isUppercase, body[..<r.lowerBound] != who {
+                sub = L("\(body[..<r.lowerBound]) đã nhắn tin \(who)", "\(body[..<r.lowerBound]) messaged \(who)")
+                body = String(body[r.upperBound...])
+            } else {
+                sub = L("\(who) đã nhắn tin cho bạn", "\(who) messaged you")
+            }
+        }
         fetchImage(d["icon"] as? String, wv: wv) { face in
-            self.notify(title: d["title"] as? String ?? t.service.name, body: d["body"] as? String ?? "", tab: t, face: face)
+            self.notify(title: t.service.name, subtitle: sub == t.service.name ? "" : sub, body: body, tab: t, face: face)
         }
     }
 
@@ -2228,13 +2251,42 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         }
     }
 
-    func notify(title: String, body: String, tab t: Tab?, file: URL? = nil, face: NSImage? = nil) {
+    /// Preview => (dòng "ai nhắn ở đâu", nội dung, ảnh).
+    func describePreview(_ d: [String: Any]?) -> (subtitle: String, body: String, img: String?)? {
+        guard let d else { return nil }
+        let str = { (k: String) in (d[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        switch d["kind"] as? String {
+        case "chat":
+            let name = str("name"), sender = str("sender")
+            guard !name.isEmpty else { return nil }
+            let sub = sender.isEmpty ? L("\(name) đã nhắn tin cho bạn", "\(name) messaged you")
+                                     : L("\(sender) đã nhắn tin \(name)", "\(sender) messaged \(name)")
+            return (sub, str("text"), d["img"] as? String)
+        case "mail":
+            let sender = str("sender")
+            guard !sender.isEmpty else { return nil }
+            let body = [str("subject"), str("snippet")].filter { !$0.isEmpty }.joined(separator: " — ")
+            return (L("\(sender) đã gửi thư cho bạn", "\(sender) sent you an email"), body, nil)
+        default: return nil
+        }
+    }
+
+    /// Nội dung dài => cắt gọn, thêm "…"
+    func shortPreview(_ s: String, _ n: Int = 110) -> String {
+        let t = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        guard t.count > n else { return t }
+        var cut = String(t.prefix(n))
+        if let sp = cut.lastIndex(of: " "), cut.distance(from: sp, to: cut.endIndex) < 20 { cut = String(cut[..<sp]) }
+        return cut.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) + "…"
+    }
+
+    func notify(title: String, subtitle: String = "", body: String, tab t: Tab?, file: URL? = nil, face: NSImage? = nil) {
         let c = UNMutableNotificationContent()
         c.title = title.isEmpty ? (t?.service.name ?? "Sidebox") : title
-        c.body = body
+        c.subtitle = subtitle
+        c.body = shortPreview(body)
         c.sound = t?.service.silent == true ? nil : .default
         if let t {
-            if c.title != t.service.name { c.subtitle = t.service.name }
             c.userInfo["tab"] = t.service.id
             if let img = notificationImage(t, face: face),
                let a = try? UNNotificationAttachment(identifier: "icon", url: img, options: nil) {
