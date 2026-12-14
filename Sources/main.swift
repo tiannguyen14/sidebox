@@ -574,6 +574,7 @@ final class Tab {
     var notifiedBadge = 0            // mức đã báo; chỉ báo khi vượt mức này
     var zeroSince: Date?
     var lastPageNotify = Date.distantPast
+    var callEndedAt: Date?           // cửa sổ cuộc gọi vừa đóng => dọn chuông còn sót
     var altTitle: (text: String, at: Date)?  // vd Messenger: "Mỹ Bùi đã nhắn tin cho bạn"
 
     init(_ s: Service) {
@@ -1297,6 +1298,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         t.lastActive = Date()
         t.notifiedBadge = t.badge  // đã xem ô này
         if t.webView == nil { load(t) } else if !t.avatarFetched, let wv = t.webView { fetchAvatar(t, wv: wv, attempt: 0) }
+        if let prev, prev !== t { stopStrayAudio(prev) }
+        stopStrayAudio(t)
         for x in tabs { x.webView?.isHidden = x !== t }
         for p in popups.values { p.overlay?.isHidden = !(p.shown && p.tab === t) }
         if let prev { refreshItem(prev) }
@@ -1559,8 +1562,38 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         else { return }
         p.closed = true
         p.obs = []
-        p.webView.stopLoading()
+        teardown(p.webView)
         popups[k] = nil
+        p.tab.callEndedAt = Date()
+        stopStrayAudio(p.tab)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.stopStrayAudio(p.tab) }
+    }
+
+    /// Đóng hẳn trang trong cửa sổ phụ (cuộc gọi Messenger…): tắt mic/camera, dừng âm thanh, bỏ trang.
+    /// Chỉ stopLoading thì trang gọi vẫn sống và tiếp tục phát chuông.
+    func teardown(_ wv: WKWebView) {
+        wv.stopLoading()
+        wv.setMicrophoneCaptureState(.none, completionHandler: nil)
+        wv.setCameraCaptureState(.none, completionHandler: nil)
+        wv.pauseAllMediaPlayback(completionHandler: nil)
+        wv.loadHTMLString("", baseURL: nil)
+    }
+
+    /// Chuông Messenger lặp lại (audio loop) đôi khi không được trang tắt sau cuộc gọi, nhất là khi ô đang ẩn.
+    /// Chỉ trong 15 phút sau khi cửa sổ gọi đóng, không còn cửa sổ gọi nào, và trang không đang báo cuộc gọi đến.
+    func stopStrayAudio(_ t: Tab) {
+        guard let end = t.callEndedAt, Date().timeIntervalSince(end) < 900, let wv = t.webView, let h = wv.url?.host?.lowercased(),
+            h.hasSuffix("messenger.com") || h.hasSuffix("facebook.com"),
+            !popups.values.contains(where: { $0.tab === t && $0.window != nil && !$0.closed })
+        else { return }
+        wv.evaluateJavaScript("""
+            (() => {
+              const incoming = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')]
+                .some(d => /Chấp nhận|Trả lời|Accept|Answer/i.test(d.innerText || '') || d.querySelector('[aria-label*="Chấp nhận"], [aria-label*="Accept"], [aria-label*="Answer"]'));
+              if (incoming) return;
+              document.querySelectorAll('audio, video').forEach(m => { if (m.loop && !m.paused) { m.pause(); m.currentTime = 0; } });
+            })()
+            """, completionHandler: nil)
     }
 
     // MARK: popups & links
@@ -2120,7 +2153,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void)
     {
-        decisionHandler(.prompt)
+        // Hỏi 1 lần cho mỗi site (messenger.com, google.com…), bấm "Luôn cho phép" thì lần sau tự cho phép
+        let site = baseDomain(origin.host.lowercased())
+        var granted = UserDefaults.standard.stringArray(forKey: "mediaGrants") ?? []
+        if granted.contains(site) { return decisionHandler(.grant) }
+        let what: String
+        switch type {
+        case .camera: what = L("camera", "camera")
+        case .microphone: what = L("micro", "microphone")
+        default: what = L("micro và camera", "microphone and camera")
+        }
+        let a = NSAlert()
+        a.messageText = L("\(site) muốn dùng \(what)", "\(site) wants to use your \(what)")
+        a.informativeText = L("Chọn \"Luôn cho phép\" để các cuộc gọi sau không phải hỏi lại.",
+                              "Choose \"Always Allow\" so future calls won't ask again.")
+        a.addButton(withTitle: L("Luôn cho phép", "Always Allow"))
+        a.addButton(withTitle: L("Không cho phép", "Don't Allow"))
+        a.beginSheetModal(for: wv.window ?? window) { r in
+            if r == .alertFirstButtonReturn {
+                granted.append(site)
+                UserDefaults.standard.set(granted, forKey: "mediaGrants")
+                decisionHandler(.grant)
+            } else {
+                decisionHandler(.deny)
+            }
+        }
     }
 
     // MARK: downloads
