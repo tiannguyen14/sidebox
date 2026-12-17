@@ -357,6 +357,55 @@ let avatarJS = """
 })()
 """
 
+/// Messenger: theo dõi mọi âm thanh trang phát (cả <audio> tạo ngầm, AudioContext, khung fbsbx.com)
+/// để sau cuộc gọi tắt được chuông còn kẹt mà không cần tải lại trang.
+let callAudioJS = """
+(() => {
+  if (!/(^|\\.)(messenger|facebook)\\.com$|(^|\\.)fbsbx\\.com$/.test(location.hostname) || window.__sbAudio) return;
+  const media = new Set(), ctxs = new Set(), held = new Set(), blocked = new Set(), last = new WeakMap();
+  let since = 0;
+  const incoming = () => window === window.top && [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')]
+    .some(d => /Chấp nhận|Trả lời|Accept|Answer/i.test(d.innerText || ''));
+  const P = HTMLMediaElement.prototype, play = P.play;
+  P.play = function () {
+    media.add(this); last.set(this, Date.now());
+    if (!this.srcObject && blocked.has(this.currentSrc || this.src)) {
+      // có cuộc gọi đến mới (hộp thoại Chấp nhận/Trả lời) hoặc đã quá 15 phút => cho kêu lại bình thường
+      if (Date.now() - since > 900000 || incoming()) api.unblock(); else return Promise.resolve();
+    }
+    return play.apply(this, arguments);
+  };
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (AC) {
+    const W = class extends AC { constructor(...a) { super(...a); ctxs.add(this); } };
+    window.AudioContext = W;
+    if (window.webkitAudioContext) window.webkitAudioContext = W;
+  }
+  const frames = (m) => { for (const f of document.querySelectorAll('iframe')) { try { f.contentWindow.postMessage(m, '*'); } catch (e) {} } };
+  const api = window.__sbAudio = {
+    silence() {
+      const now = since = Date.now();
+      for (const m of media) {
+        if (m.srcObject) continue;  // luồng gọi thật, không đụng
+        if (!m.paused || now - (last.get(m) || 0) < 10000) { blocked.add(m.currentSrc || m.src); try { m.pause(); } catch (e) {} }
+      }
+      for (const c of ctxs) if (c.state === 'running') { held.add(c); c.suspend().catch(() => {}); }
+      frames({ sbAudio: 'silence' });
+    },
+    unblock() {
+      blocked.clear();
+      for (const c of held) c.resume().catch(() => {});
+      held.clear();
+      frames({ sbAudio: 'unblock' });
+    }
+  };
+  window.addEventListener('message', (e) => {
+    const k = e.data && e.data.sbAudio;
+    if (k === 'silence' || k === 'unblock') api[k]();
+  });
+})()
+"""
+
 // MARK: - Web view
 
 /// Kéo thả file: AppKit tìm đích thả qua _hitTest:dragTypes:, và WKWebView trả về chính nó cả khi đang ẩn.
@@ -1198,6 +1247,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         cfg.preferences.isElementFullscreenEnabled = true
         let ucc = WKUserContentController()
         ucc.addUserScript(WKUserScript(source: shimJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: callAudioJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: messengerCSS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         ucc.add(self, name: "sidebox")
         cfg.userContentController = ucc
@@ -1566,7 +1616,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         popups[k] = nil
         p.tab.callEndedAt = Date()
         stopStrayAudio(p.tab)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.stopStrayAudio(p.tab) }
+        for d in [1.5, 4.0, 10.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + d) { self.stopStrayAudio(p.tab) }
+        }
     }
 
     /// Đóng hẳn trang trong cửa sổ phụ (cuộc gọi Messenger…): tắt mic/camera, dừng âm thanh, bỏ trang.
@@ -1591,7 +1643,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
               const incoming = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')]
                 .some(d => /Chấp nhận|Trả lời|Accept|Answer/i.test(d.innerText || '') || d.querySelector('[aria-label*="Chấp nhận"], [aria-label*="Accept"], [aria-label*="Answer"]'));
               if (incoming) return;
-              document.querySelectorAll('audio, video').forEach(m => { if (m.loop && !m.paused) { m.pause(); m.currentTime = 0; } });
+              if (window.__sbAudio) window.__sbAudio.silence();
+              document.querySelectorAll('audio, video').forEach(m => { if (!m.srcObject && !m.paused) m.pause(); });
             })()
             """, completionHandler: nil)
     }
@@ -1834,6 +1887,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         acc.layoutAttribute = .trailing
         w.addTitlebarAccessoryViewController(acc)
         popups[ObjectIdentifier(p)] = popup
+        t.webView?.evaluateJavaScript("window.__sbAudio && window.__sbAudio.unblock()", completionHandler: nil)
         // Hiện cửa sổ trễ một chút: popup chỉ để mở link ngoài / tải file sẽ tự đóng, không bị chớp.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             if !popup.closed { w.makeKeyAndOrderFront(nil) }
